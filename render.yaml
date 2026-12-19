@@ -1,0 +1,56 @@
+# Render Blueprint for PhishGuard (Frontend Static Site + Docker Backend Web Service)
+# Deploy via Render Dashboard -> New -> Blueprint -> connect this repository.
+# Note: On the Free plan, /app/data (SQLite history) is ephemeral and resets on restart/redeploy.
+
+services:
+  - type: web
+    name: phishguard-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./docker/backend.render.Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: MODELS_DIR
+        value: /models
+      - key: REPORTS_DIR
+        value: /reports
+      - key: DATA_DIR
+        value: /app/data
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      # Render Free tier has 512 MB RAM; headless Chromium + ML models use ~718 MiB locally.
+      # Keep SCREENSHOT_ENABLED=false on Free tier (set "true" on >=2 GB plans like Standard).
+      - key: SCREENSHOT_ENABLED
+        value: "false"
+      # Update this if Render assigns a different subdomain to phishguard-web.
+      - key: CORS_ORIGINS
+        value: https://phishguard-web.onrender.com
+      - key: GOOGLE_SAFE_BROWSING_API_KEY
+        sync: false
+      - key: VIRUSTOTAL_API_KEY
+        sync: false
+      - key: URLSCAN_API_KEY
+        sync: false
+      - key: URLSCAN_VISIBILITY
+        value: unlisted
+
+  - type: web
+    name: phishguard-web
+    runtime: static
+    buildCommand: >-
+      case "$BACKEND_HOST" in
+        *.onrender.com) VITE_API_BASE="https://$BACKEND_HOST" ;;
+        *) VITE_API_BASE="https://$BACKEND_HOST.onrender.com" ;;
+      esac && export VITE_API_BASE && cd frontend && npm ci --no-audit --no-fund && npm run build
+    staticPublishPath: frontend/dist
+    envVars:
+      - key: BACKEND_HOST
+        fromService:
+          type: web
+          name: phishguard-api
+          property: host
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
