@@ -38,6 +38,8 @@ WORKDIR /app
 COPY --chown=app:app backend/app ./app
 COPY --chown=app:app ml/models /models
 COPY --chown=app:app ml/reports /reports
+# Render does not run `git lfs pull`; resolve any LFS pointer .joblib files from GitHub raw.
+RUN python -c "import pathlib, urllib.request; [urllib.request.urlretrieve('https://github.com/pikachuvijay/phishing-detector/raw/main/ml/models/' + p.relative_to('/models').as_posix(), p) for p in pathlib.Path('/models').rglob('*.joblib') if p.read_bytes()[:40].startswith(b'version https://git-lfs.github.com/spec/')]"
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
