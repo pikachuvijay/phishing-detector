@@ -49,6 +49,7 @@ export default function QrScannerPage() {
   const [result, setResult] = useState<QrScanResponse | null>(null);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [history, setHistory] = useState<ModuleScanItem[]>([]);
+  const [apiStatus, setApiStatus] = useState<"checking" | "ready" | "offline">("checking");
 
   const loadHistory = useCallback(() => {
     modulesApi
@@ -60,6 +61,10 @@ export default function QrScannerPage() {
   }, []);
 
   useEffect(() => {
+    modulesApi
+      .health()
+      .then(() => setApiStatus("ready"))
+      .catch(() => setApiStatus("offline"));
     loadHistory();
   }, [loadHistory]);
 
@@ -161,6 +166,21 @@ export default function QrScannerPage() {
         <Link to="/" className="hover:text-biolume">
           URL Scanner
         </Link>
+        <span
+          className={`chip ml-auto text-xs ${
+            apiStatus === "ready"
+              ? "border-biolume/60 text-biolume"
+              : apiStatus === "offline"
+                ? "border-lure/60 text-lure"
+                : "text-mist"
+          }`}
+        >
+          {apiStatus === "ready"
+            ? "Scanner API ready"
+            : apiStatus === "offline"
+              ? "Scanner API waking / unreachable"
+              : "Connecting to API..."}
+        </span>
       </div>
 
       <h1 className="mt-6 font-display text-display-lg font-extrabold">QR Code Phishing Scanner</h1>

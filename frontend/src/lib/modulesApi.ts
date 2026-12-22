@@ -1,12 +1,35 @@
 import { ApiError } from "./api";
 import type { EmailScanResponse, ModuleScanItem, ModulesHealth, QrScanResponse } from "./moduleTypes";
 
-const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+const BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? "").trim().replace(/\/+$/, "");
+
+const TRANSIENT_STATUSES = new Set([502, 503, 504]);
+
+async function fetchWithRetry(url: string, init?: RequestInit, retries = 1): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if (attempt < retries && TRANSIENT_STATUSES.has(res.status)) {
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+    }
+  }
+  throw lastErr;
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`${BASE}${path}`, {
+    res = await fetchWithRetry(`${BASE}${path}`, {
       ...init,
       headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     });
@@ -40,7 +63,7 @@ export const modulesApi = {
     form.append("use_cache", String(useCache));
     let res: Response;
     try {
-      res = await fetch(`${BASE}/api/modules/qr/scan-image`, { method: "POST", body: form });
+      res = await fetchWithRetry(`${BASE}/api/modules/qr/scan-image`, { method: "POST", body: form });
     } catch {
       throw new ApiError("Can't reach the PhishGuard QR scanner API.", 0, "offline");
     }

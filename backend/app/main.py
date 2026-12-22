@@ -75,8 +75,12 @@ def create_app(settings: Settings | None = None, scanner: Scanner | None = None)
         lifespan=lifespan,
     )
     app.add_middleware(
-        CORSMiddleware, allow_origins=settings.cors_list, allow_credentials=False,
-        allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
+        CORSMiddleware,
+        allow_origins=settings.cors_list,
+        allow_origin_regex=settings.cors_origin_regex.strip() or None,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
     )
     limiter = RateLimiter(settings.rate_limit_per_minute)
 

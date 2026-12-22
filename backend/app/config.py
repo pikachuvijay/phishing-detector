@@ -38,6 +38,7 @@ class Settings(BaseSettings):
 
     # --- service ---
     cors_origins: str = "http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173"
+    cors_origin_regex: str = ""  # optional regex for dynamic preview/Render origins
     extension_origin: str = ""  # exact chrome-extension://<id> origin when set
     rate_limit_per_minute: int = 10
     extension_rate_limit_per_minute: int = 60

@@ -1,6 +1,6 @@
 import type { Health, HistoryItem, Results, ScanResult } from "./types";
 
-const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
+const BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? "").trim().replace(/\/+$/, "");
 
 export class ApiError extends Error {
   constructor(message: string, public status: number, public code?: string) {

@@ -307,3 +307,51 @@ def test_qr_live_payload_url_ssrf_and_non_url(qr_client):
     assert r_text.status_code == 200
     assert r_text.json()["verdict"] == "non_url"
     assert r_text.json()["items"][0]["kind"] == "text"
+
+
+def test_qr_cors_origin_regex(tmp_path, model_dir, site_transport, resolver):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "results.json").write_text(json.dumps({"model_version": "vtest", "feature_sets": {}}))
+    s = Settings(
+        _env_file=None,
+        models_dir=model_dir,
+        reports_dir=reports,
+        data_dir=tmp_path / "data",
+        cors_origins="https://phishguard-web.onrender.com",
+        cors_origin_regex=r"^https://phishguard-web(-[a-z0-9]+)?\.onrender\.com$",
+    )
+    (s.data_dir / "screenshots").mkdir(parents=True)
+    reg = ModelRegistry(model_dir)
+    reg.load()
+    scanner = Scanner(
+        s,
+        reg,
+        History(s.data_dir / "history.sqlite3"),
+        _StubBrowser(),
+        fetcher=SafeFetcher(s, transport=site_transport, resolver=resolver),
+        intel=Intel(s, transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))),
+        whois_fn=_fake_whois,
+        tls_fn=_fake_tls,
+        resolver=resolver,
+    )
+    with TestClient(create_app(s, scanner)) as client:
+        ok_pre = client.options(
+            "/api/modules/qr/scan-payload",
+            headers={
+                "Origin": "https://phishguard-web-ab12.onrender.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Content-Type",
+            },
+        )
+        assert ok_pre.status_code == 200
+        assert ok_pre.headers.get("access-control-allow-origin") == "https://phishguard-web-ab12.onrender.com"
+
+        bad_pre = client.options(
+            "/api/modules/qr/scan-payload",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert bad_pre.headers.get("access-control-allow-origin") is None
