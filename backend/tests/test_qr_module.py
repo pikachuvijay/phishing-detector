@@ -364,7 +364,16 @@ def test_qr_cors_origin_regex(tmp_path, model_dir, site_transport, resolver):
         assert bad_pre.headers.get("access-control-allow-origin") is None
 
 
-def _make_browser_client(tmp_path, model_dir, site_transport, resolver, *, gsb_flag_paypal: bool = False, launch_timeout_s: float = 22.0):
+def _make_browser_client(
+    tmp_path,
+    model_dir,
+    site_transport,
+    resolver,
+    *,
+    gsb_flag_paypal: bool = False,
+    launch_timeout_s: float = 22.0,
+    screenshot_enabled: bool = True,
+):
     from app.services.browser import Browser
 
     reports = tmp_path / "reports"
@@ -376,6 +385,7 @@ def _make_browser_client(tmp_path, model_dir, site_transport, resolver, *, gsb_f
         reports_dir=reports,
         data_dir=tmp_path / "data",
         rate_limit_per_minute=50,
+        screenshot_enabled=screenshot_enabled,
         browser_launch_timeout_s=launch_timeout_s,
         browser_concurrency=1,
         google_safe_browsing_api_key="k" if gsb_flag_paypal else "",
@@ -631,3 +641,76 @@ def test_qr_upload_and_camera_with_browser_timeout_cleanup_and_recovery(tmp_path
             assert shot2 and client.get(shot2).status_code == 200
     finally:
         asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
+
+
+def test_qr_upload_and_live_camera_with_screenshots_disabled_never_launches_chromium(
+    tmp_path, model_dir, site_transport, resolver, monkeypatch
+):
+    import playwright.async_api as pw_async
+
+    def _boom_playwright():
+        raise AssertionError("Playwright must not be launched when screenshot_enabled=False")
+
+    monkeypatch.setattr(pw_async, "async_playwright", _boom_playwright)
+
+    s, browser, scanner = _make_browser_client(
+        tmp_path,
+        model_dir,
+        site_transport,
+        resolver,
+        gsb_flag_paypal=True,
+        screenshot_enabled=False,
+    )
+    phish_img = make_qr_image("http://paypal.example.com/login")
+    legit_img = make_qr_image("https://example.com/")
+
+    with TestClient(create_app(s, scanner)) as client:
+        # 1. PNG and JPEG QR image uploads decode URL, return phishing verdict, and report screenshot disabled
+        for fmt, mime in (("PNG", "image/png"), ("JPEG", "image/jpeg")):
+            r_img = client.post(
+                "/api/modules/qr/scan-image",
+                files={"file": (f"phish.{fmt.lower()}", _img_bytes(phish_img, fmt=fmt), mime)},
+                data={"use_cache": "false"},
+            )
+            assert r_img.status_code == 200, r_img.text
+            d_img = r_img.json()
+            assert d_img["status"] == "ok"
+            assert d_img["source"] == "image_upload"
+            assert d_img["verdict"] == "phishing"
+            assert d_img["items"][0]["url"] == "http://paypal.example.com/login"
+            assert d_img["items"][0]["url_scan"]["verdict"] == "phishing"
+            assert d_img["items"][0]["url_scan"]["screenshot_url"] is None
+            assert "disabled" in (d_img["items"][0]["url_scan"]["screenshot_error"] or "").lower()
+
+        # Legitimate QR image upload also succeeds cleanly
+        r_legit_img = client.post(
+            "/api/modules/qr/scan-image",
+            files={"file": ("legit.png", _img_bytes(legit_img, fmt="PNG"), "image/png")},
+            data={"use_cache": "false"},
+        )
+        assert r_legit_img.status_code == 200
+        assert r_legit_img.json()["verdict"] == "legitimate"
+        assert r_legit_img.json()["items"][0]["url_scan"]["screenshot_url"] is None
+
+        # 2. Live camera QR payload scans (phishing + legitimate) work without Chromium
+        r_cam_phish = client.post(
+            "/api/modules/qr/scan-payload",
+            json={"payload": "http://paypal.example.com/login", "source": "live_camera", "use_cache": False},
+        )
+        assert r_cam_phish.status_code == 200, r_cam_phish.text
+        d_cam = r_cam_phish.json()
+        assert d_cam["status"] == "ok"
+        assert d_cam["source"] == "live_camera"
+        assert d_cam["verdict"] == "phishing"
+        assert d_cam["items"][0]["url_scan"]["screenshot_url"] is None
+        assert "disabled" in (d_cam["items"][0]["url_scan"]["screenshot_error"] or "").lower()
+
+        r_cam_legit = client.post(
+            "/api/modules/qr/scan-payload",
+            json={"payload": "https://example.com/", "source": "live_camera", "use_cache": False},
+        )
+        assert r_cam_legit.status_code == 200
+        assert r_cam_legit.json()["verdict"] == "legitimate"
+        assert r_cam_legit.json()["items"][0]["url_scan"]["screenshot_url"] is None
+
+    assert browser._browser is None and browser._pw is None

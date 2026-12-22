@@ -405,3 +405,80 @@ async def test_cleanup_locked_does_not_deadlock_under_lock_or_cancellation(tmp_p
     async with b._lock:
         await asyncio.wait_for(b._cleanup_locked(), timeout=3.0)
     assert b._browser is None and b._pw is None
+
+
+async def test_url_scan_with_screenshots_disabled_never_launches_chromium(
+    tmp_path, model_dir, site_transport, resolver, monkeypatch
+):
+    from fastapi.testclient import TestClient
+    import playwright.async_api as pw_async
+
+    from app.main import create_app
+
+    def _boom_playwright():
+        raise AssertionError("Playwright must not be launched when screenshot_enabled=False")
+
+    monkeypatch.setattr(pw_async, "async_playwright", _boom_playwright)
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "results.json").write_text(json.dumps({"model_version": "vtest", "feature_sets": {}}))
+    s = Settings(
+        _env_file=None,
+        models_dir=model_dir,
+        reports_dir=reports,
+        data_dir=tmp_path / "data",
+        screenshot_enabled=False,
+        google_safe_browsing_api_key="k",
+    )
+    (s.data_dir / "screenshots").mkdir(parents=True)
+    reg = ModelRegistry(model_dir)
+    reg.load()
+    reg.reputable = frozenset({"example.com"})
+
+    browser = Browser(s)
+    # Direct _ensure() and capture() must also refuse to launch Chromium
+    assert await browser._ensure() is None
+    direct_res = await browser.capture("https://example.com/", tmp_path / "unused.jpg")
+    assert direct_res == {"ok": False, "error": "Screenshots disabled."}
+    assert not (tmp_path / "unused.jpg").exists()
+
+    def _gsb(req):
+        if "safebrowsing" in str(req.url):
+            body = json.loads(req.content)
+            flagged = any("paypal" in e["url"] for e in body["threatInfo"]["threatEntries"])
+            return httpx.Response(200, json={"matches": [{"threatType": "SOCIAL_ENGINEERING"}]} if flagged else {})
+        return httpx.Response(200, json={})
+
+    sc = Scanner(
+        s,
+        reg,
+        History(s.data_dir / "h.sqlite3"),
+        browser,
+        fetcher=SafeFetcher(s, transport=site_transport, resolver=resolver),
+        intel=Intel(s, transport=httpx.MockTransport(_gsb)),
+        whois_fn=lambda d: _async_val({"available": True, "domain": d, "age_days": 5000}),
+        tls_fn=lambda t: _async_val({"available": True, "verified": True, "issuer": "CA", "expired": False, "self_signed": False}),
+        resolver=resolver,
+    )
+
+    with TestClient(create_app(s, sc)) as client:
+        h = client.get("/api/health").json()
+        assert h["status"] == "ok"
+        assert h["browser"]["enabled"] is False
+        assert h["browser"]["available"] is None
+
+        r_legit = client.post("/api/scan", json={"url": "https://example.com/", "use_cache": False})
+        assert r_legit.status_code == 200
+        d_legit = r_legit.json()
+        assert d_legit["verdict"] == "legitimate"
+        assert d_legit["screenshot_url"] is None
+        assert "disabled" in (d_legit["screenshot_error"] or "").lower()
+
+        r_phish = client.post("/api/scan", json={"url": "https://login-paypal-secure.example.com/login", "use_cache": False})
+        assert r_phish.status_code == 200
+        d_phish = r_phish.json()
+        assert d_phish["verdict"] == "phishing"
+        assert d_phish["screenshot_url"] is None
+        assert "disabled" in (d_phish["screenshot_error"] or "").lower()
+    assert browser._browser is None and browser._pw is None

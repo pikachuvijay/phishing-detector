@@ -19,10 +19,10 @@ services:
         value: /app/data
       - key: TRUST_PROXY_HEADERS
         value: "true"
-      # Headless Chromium + ML models can approach Render Free tier's 512 MB RAM limit on heavy pages;
-      # set "false" if OOM occurs on Free tier, or use a >=2 GB plan for guaranteed headroom.
+      # Headless Chromium + ML models exceed Render Free tier's 512 MB RAM limit (causing 502 OOM restarts);
+      # keep disabled on Free tier, or set "true" only if upgraded to a >=2 GB plan.
       - key: SCREENSHOT_ENABLED
-        value: "true"
+        value: "false"
       - key: BROWSER_LAUNCH_TIMEOUT_S
         value: "22.0"
       - key: BROWSER_CONCURRENCY

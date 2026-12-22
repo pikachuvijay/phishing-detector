@@ -51,6 +51,8 @@ class Browser:
                 pass
 
     async def _ensure(self):
+        if not self.s.screenshot_enabled:
+            return None
         async with self._lock:
             if self._browser is not None and self._browser.is_connected():
                 return self._browser

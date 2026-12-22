@@ -79,7 +79,11 @@ class Scanner:
         final_url = fetch.final_url if fetch.ok else url
         shot_path = self.s.data_dir / "screenshots" / f"{scan_id}.jpg"
         robots_t = asyncio.create_task(timed("robots", self.fetcher.robots_exists(final_url))) if fetch.ok else None
-        shot_t = asyncio.create_task(timed("screenshot", self.browser.capture(final_url, shot_path)))
+        shot_t = (
+            asyncio.create_task(timed("screenshot", self.browser.capture(final_url, shot_path)))
+            if self.s.screenshot_enabled
+            else None
+        )
 
         budget = max(5.0, self.s.total_scan_budget_s - (time.perf_counter() - t0))
         pending = [t for t in (tls_t, whois_t, gsb_t, vt_t, us_t, robots_t, shot_t) if t is not None]
@@ -98,7 +102,11 @@ class Scanner:
         vt = res(vt_t, {"status": "error", "error": "timeout"})
         us = res(us_t, {"status": "error", "error": "timeout"})
         robots = res(robots_t, False)
-        shot = res(shot_t, {"ok": False, "error": "Screenshot timed out."})
+        shot = (
+            res(shot_t, {"ok": False, "error": "Screenshot timed out."})
+            if self.s.screenshot_enabled
+            else {"ok": False, "error": "Screenshots disabled."}
+        )
 
         # ---------------------------------------------------------------- features + models
         url_feats = extract_url_features(url)
