@@ -17,11 +17,13 @@ import asyncio
 import logging
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from ..config import Settings
 from ..security.ssrf import UnsafeURLError, check_url
 
 log = logging.getLogger("phishguard.browser")
+_SKIP_RESOURCE_TYPES = frozenset({"media", "websocket", "eventsource"})
 
 
 class Browser:
@@ -46,10 +48,12 @@ class Browser:
                 self._browser = await self._pw.chromium.launch(
                     headless=True,
                     chromium_sandbox=self.s.browser_sandbox,
+                    timeout=12000,
                     args=[
-                        "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--disable-background-networking",
-                        "--disable-sync", "--disable-default-apps", "--no-first-run", "--mute-audio",
-                        "--disable-features=DownloadBubble,DownloadBubbleV2",
+                        "--disable-dev-shm-usage", "--disable-gpu", "--disable-software-rasterizer",
+                        "--renderer-process-limit=1", "--no-zygote", "--disable-extensions",
+                        "--disable-background-networking", "--disable-sync", "--disable-default-apps",
+                        "--no-first-run", "--mute-audio", "--disable-features=DownloadBubble,DownloadBubbleV2",
                     ],
                 )
                 self.available = True
@@ -79,17 +83,31 @@ class Browser:
         except Exception:  # noqa: BLE001
             pass
 
-    async def _capture_once(self, browser, url: str, out_path: Path) -> dict:
+    async def _capture_once(self, browser, url: str, out_path: Path, budget_s: float) -> dict:
         blocked = 0
+        host_cache: dict[tuple[str, str, int | None], bool] = {}
 
         async def guard(route):
             nonlocal blocked
-            req_url = route.request.url
+            req = route.request
+            req_url = req.url
             if req_url.startswith(("data:", "blob:", "about:")):
                 return await route.continue_()
+            if req.resource_type in _SKIP_RESOURCE_TYPES:
+                return await route.abort("blockedbyclient")
+            parsed = urlparse(req_url)
+            cache_key = (parsed.scheme, (parsed.hostname or "").lower(), parsed.port)
+            cached = host_cache.get(cache_key)
+            if cached is True:
+                return await route.continue_()
+            if cached is False:
+                blocked += 1
+                return await route.abort("blockedbyclient")
             try:
                 await asyncio.to_thread(check_url, req_url, allow_private=self.s.allow_private_targets)
+                host_cache[cache_key] = True
             except UnsafeURLError:
+                host_cache[cache_key] = False
                 blocked += 1
                 return await route.abort("blockedbyclient")
             except Exception:  # noqa: BLE001
@@ -97,7 +115,7 @@ class Browser:
             return await route.continue_()
 
         ctx = await browser.new_context(
-            viewport={"width": 1280, "height": 800},
+            viewport={"width": 1024, "height": 640},
             user_agent=self.s.user_agent,
             accept_downloads=False,
             service_workers="block",
@@ -113,8 +131,8 @@ class Browser:
             page.on("download", lambda d: asyncio.ensure_future(d.cancel()))
             page.on("dialog", lambda d: asyncio.ensure_future(d.dismiss()))
 
-            nav_timeout_ms = int(self.s.screenshot_timeout_s * 1000)
-            shot_timeout_ms = max(5000, min(nav_timeout_ms, 10000))
+            nav_timeout_ms = max(2500, min(int(budget_s * 1000), 9000))
+            shot_timeout_ms = max(2500, min(nav_timeout_ms, 6000))
             resp = None
             nav_err = None
             try:
@@ -127,12 +145,12 @@ class Browser:
                 reason = nav_err or "Empty or browser error page"
                 return {"ok": False, "error": f"Navigation failed: {reason}", "blocked_requests": blocked, "retryable": True}
 
-            for state, ms in (("load", 2500), ("networkidle", 2000)):
-                try:
-                    await page.wait_for_load_state(state, timeout=ms)
-                except Exception:  # noqa: BLE001
-                    pass
-            await asyncio.sleep(0.25)
+            # Short bounded wait for initial paint/styles without blocking on networkidle or slow 3P trackers.
+            try:
+                await page.wait_for_load_state("load", timeout=1500)
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.2)
 
             log.info("Screenshot navigation completed url=%s status=%s", current_url, resp.status if resp else None)
 
@@ -182,21 +200,39 @@ class Browser:
             return {"ok": False, "error": "Screenshots disabled."}
 
         t0 = time.perf_counter()
+        max_budget_s = min(max(self.s.screenshot_timeout_s, 6.0), 15.0)
         log.info("Screenshot capture started url=%s path=%s", url, out_path)
 
         async with self._sem:
             last_res: dict = {"ok": False, "error": "Screenshot unavailable."}
             for attempt in range(2):
-                browser = await self._ensure()
+                remaining = max_budget_s - (time.perf_counter() - t0)
+                if remaining <= 1.0:
+                    last_res = {"ok": False, "error": "Screenshot timed out."}
+                    break
+                try:
+                    browser = await asyncio.wait_for(self._ensure(), timeout=min(remaining, 12.0))
+                except asyncio.TimeoutError:
+                    last_res = {"ok": False, "error": "Headless browser launch timed out."}
+                    break
                 if browser is None:
                     last_res = {
                         "ok": False,
                         "error": "Headless browser not available on this machine (it is included in the Docker image).",
                     }
                     break
-                res = await self._capture_once(browser, url, out_path)
+                attempt_budget = max_budget_s - (time.perf_counter() - t0)
+                try:
+                    res = await asyncio.wait_for(
+                        self._capture_once(browser, url, out_path, attempt_budget),
+                        timeout=max(2.0, attempt_budget),
+                    )
+                except asyncio.TimeoutError:
+                    out_path.unlink(missing_ok=True)
+                    res = {"ok": False, "error": "Screenshot timed out.", "retryable": False}
                 last_res = res
-                if res.get("ok") or not res.get("retryable") or attempt == 1:
+                elapsed = time.perf_counter() - t0
+                if res.get("ok") or not res.get("retryable") or attempt == 1 or (max_budget_s - elapsed) < 4.0:
                     break
                 log.warning("Retrying screenshot capture url=%s reason=%s", url, res.get("error"))
                 if not browser.is_connected():

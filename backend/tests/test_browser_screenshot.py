@@ -238,3 +238,52 @@ def test_screenshot_endpoint_serves_jpeg_with_cors_for_url_and_qr(tmp_path, mode
         assert r_qr.status_code == 200
         qr_shot = r_qr.json()["items"][0]["url_scan"]["screenshot_url"]
         assert qr_shot and qr_shot.startswith("/api/screenshots/") and qr_shot.endswith(".jpg")
+
+
+async def test_browser_slow_unreachable_and_timeout_cleanup(tmp_path):
+    import asyncio
+    import time
+
+    # 1. Slow website where load event stalls: domcontentloaded succeeds and screenshot completes fast
+    b_slow = Browser(Settings(_env_file=None, data_dir=tmp_path, screenshot_timeout_s=8.0))
+    fake_slow = _FakeBrowserHandle(["no_networkidle"])
+    b_slow._ensure = lambda: _async_val(fake_slow)  # type: ignore[method-assign]
+    t0 = time.perf_counter()
+    res_slow = await b_slow.capture("https://slow.example/", tmp_path / "slow.jpg")
+    elapsed = time.perf_counter() - t0
+    assert res_slow["ok"] is True
+    assert elapsed < 3.0
+    assert fake_slow.contexts[0].page.closed and fake_slow.contexts[0].closed
+
+    # 2. Unreachable website (about:blank + TimeoutError)
+    b_unreach = Browser(Settings(_env_file=None, data_dir=tmp_path, screenshot_timeout_s=6.0))
+    fake_unreach = _FakeBrowserHandle(["blank_fail"])
+    b_unreach._ensure = lambda: _async_val(fake_unreach)  # type: ignore[method-assign]
+    res_unreach = await b_unreach.capture("https://unreachable.invalid/", tmp_path / "unreach.jpg")
+    assert res_unreach["ok"] is False
+    assert "Navigation failed" in res_unreach["error"]
+    assert fake_unreach.contexts[0].page.closed and fake_unreach.contexts[0].closed
+
+    # 3. Overall capture timeout when _capture_once hangs
+    b_timeout = Browser(Settings(_env_file=None, data_dir=tmp_path, screenshot_timeout_s=6.0))
+    fake_ok = _FakeBrowserHandle(["ok"])
+    b_timeout._ensure = lambda: _async_val(fake_ok)  # type: ignore[method-assign]
+
+    async def _hang(*args, **kwargs):
+        await asyncio.sleep(10)
+        return {"ok": True}
+
+    b_timeout._capture_once = _hang  # type: ignore[method-assign]
+    orig_wait_for = asyncio.wait_for
+
+    async def _fast_wait(coro, timeout=None):
+        return await orig_wait_for(coro, timeout=min(timeout or 0.1, 0.1))
+
+    asyncio.wait_for = _fast_wait  # type: ignore[assignment]
+    try:
+        res_to = await b_timeout.capture("https://hang.example/", tmp_path / "hang.jpg")
+    finally:
+        asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
+    assert res_to["ok"] is False
+    assert "timed out" in res_to["error"].lower()
+    assert not (tmp_path / "hang.jpg").exists()
