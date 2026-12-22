@@ -1,0 +1,12 @@
+[
+  { "id": 3001, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||popads.net^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3002, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||popcash.net^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3003, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||propellerads.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3004, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||onclickads.net^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3005, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||adsterra.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3006, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||hilltopads.net^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3007, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||juicyads.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3008, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||exoclick.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3009, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||realsrv.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } },
+  { "id": 3010, "priority": 2, "action": { "type": "block" }, "condition": { "urlFilter": "||onclkds.com^", "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest"] } }
+]

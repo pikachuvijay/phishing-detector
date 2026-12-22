@@ -409,6 +409,14 @@ Copy `.env.example` to **`backend/.env`**. Every key is optional; a missing key 
 
 `backend/.env` is listed in `.gitignore`, and the push scripts refuse to commit any `.env` file.
 
+### Obtaining Threat Intelligence API Keys
+
+1. **Google Safe Browsing (`GOOGLE_SAFE_BROWSING_API_KEY`)**: Create/select a Google Cloud project, enable **Safe Browsing API**, and create an API key under *APIs & Services -> Credentials*.
+2. **VirusTotal (`VIRUSTOTAL_API_KEY`)**: Sign in at virustotal.com, open your profile menu -> **API Key**, and copy the v3 key (free tier: 4 lookups/min, 500/day).
+3. **urlscan.io (`URLSCAN_API_KEY`, `URLSCAN_VISIBILITY`)**: Sign in at urlscan.io, open *Settings & API -> New API Key*, and leave `URLSCAN_VISIBILITY=unlisted` unless you want public submissions.
+
+Add the keys to `backend/.env` and restart Docker Compose (`docker compose up -d backend`). Keys stay strictly on the backend and are never exposed to React or the browser extension.
+
 ## Security model
 
 Scanning arbitrary URLs from a server is an SSRF risk, so every outbound request is constrained:

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import Reveal from "../Reveal";
 import { api, assetUrl } from "../../lib/api";
@@ -64,20 +64,50 @@ function Contributions({ items, title }: { items: Contribution[]; title: string 
   );
 }
 
-function IntelCard({ name, r, children }: { name: string; r: IntelResult; children?: React.ReactNode }) {
-  const label: Record<IntelResult["status"], string> = {
-    not_configured: "Not configured", ok: "Checked", pending: "Queued", rate_limited: "Rate limited", error: "Error",
+type IntelBadgeTone = "neutral" | "good" | "warn" | "bad";
+
+function IntelCard({
+  name,
+  r,
+  outcome,
+  children,
+}: {
+  name: string;
+  r: IntelResult;
+  outcome?: "clean" | "threat" | "completed";
+  children?: React.ReactNode;
+}) {
+  const statusLabel: Record<IntelResult["status"], string> = {
+    not_configured: "Not configured",
+    ok: outcome === "threat" ? "Threat detected" : outcome === "clean" ? "No threats found" : "Completed",
+    pending: "Pending",
+    rate_limited: "Rate limited",
+    error: "API error",
+  };
+  const tone: IntelBadgeTone =
+    r.status === "not_configured"
+      ? "neutral"
+      : r.status === "error" || outcome === "threat"
+        ? "bad"
+        : r.status === "ok"
+          ? "good"
+          : "warn";
+  const toneClass: Record<IntelBadgeTone, string> = {
+    neutral: "",
+    good: "border-biolume/50 text-biolume",
+    warn: "border-kelp/50 text-kelp",
+    bad: "border-lure/50 text-lure",
   };
   return (
     <div className="rounded-2xl border border-reef/70 p-4">
       <div className="flex items-center justify-between gap-2">
         <p className="font-semibold">{name}</p>
-        <span className={`chip ${r.status === "not_configured" ? "" : r.status === "ok" ? "border-biolume/50 text-biolume" : r.status === "error" ? "border-lure/50 text-lure" : "border-kelp/50 text-kelp"}`}>{label[r.status]}</span>
+        <span className={`chip ${toneClass[tone]}`}>{statusLabel[r.status]}</span>
       </div>
       <div className="mt-2 text-sm text-mist">
-        {r.status === "not_configured" ? "Add an API key in backend/.env to enable this check." : children}
-        {r.status === "error" && <span>{String(r.error ?? "The service returned an error.")}</span>}
-        {r.status === "rate_limited" && <span>Free-tier limit reached; try again in a minute.</span>}
+        {r.status === "not_configured" ? "Not configured. Add an API key in backend/.env to enable this check." : children}
+        {r.status === "error" && <span>{String(r.error ?? "The service returned an API error.")}</span>}
+        {r.status === "rate_limited" && <span>Rate limit reached; try again shortly.</span>}
       </div>
     </div>
   );
@@ -93,17 +123,23 @@ function UrlscanPanel({ r }: { r: IntelResult }) {
     try { setState(await api.urlscan(String(r.uuid))); } catch { /* keep previous */ }
     setLoading(false);
   };
+  const outcome = data.status === "ok" ? (data.malicious ? "threat" : "clean") : undefined;
   return (
-    <IntelCard name="urlscan.io" r={{ ...r, status: data.status } as IntelResult}>
+    <IntelCard name="urlscan.io" r={{ ...r, status: data.status } as IntelResult} outcome={outcome}>
       {data.status === "ok" ? (
-        <span>{data.malicious ? "Marked malicious" : "No malicious verdict"}{data.brands?.length ? `, impersonating ${data.brands.join(", ")}` : ""}. </span>
-      ) : (
-        <span>{String(r.message ?? "")} </span>
-      )}
+        <span>
+          {data.malicious ? "Malicious verdict" : "No malicious verdict"}
+          {data.score != null ? ` (score ${data.score})` : ""}
+          {data.brands?.length ? `, impersonating ${data.brands.join(", ")}` : ""}
+          {data.page_country ? ` — ${data.page_country}` : ""}.{" "}
+        </span>
+      ) : data.status === "pending" ? (
+        <span>{String(r.message ?? "Scan queued at urlscan.io.")} </span>
+      ) : null}
       {data.report_url && <a className="text-biolume underline-offset-4 hover:underline" href={String(data.report_url)} target="_blank" rel="noreferrer noopener">Open report</a>}
-      {r.uuid && data.status !== "ok" && (
+      {r.uuid && data.status === "pending" && (
         <button onClick={check} disabled={loading} className="ml-3 text-foam underline underline-offset-4 disabled:opacity-50">
-          {loading ? "Checking" : "Check result"}
+          {loading ? "Checking..." : "Check result"}
         </button>
       )}
     </IntelCard>
@@ -119,6 +155,21 @@ export default function ResultView({ r }: { r: ScanResult }) {
   const shot = assetUrl(r.screenshot_url);
   const signals = [...r.signals].sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || Math.abs(b.impact) - Math.abs(a.impact));
   const [showTech, setShowTech] = useState(false);
+  const [shotLoading, setShotLoading] = useState(Boolean(shot));
+  const [shotFailed, setShotFailed] = useState(false);
+  const imgRef = useRef<HTMLImageElement>(null);
+
+  useEffect(() => {
+    setShotLoading(Boolean(shot));
+    setShotFailed(false);
+    const el = imgRef.current;
+    if (el && el.complete && shot) {
+      setShotLoading(false);
+      if (el.naturalWidth === 0) {
+        setShotFailed(true);
+      }
+    }
+  }, [shot]);
 
   return (
     <div className="space-y-5">
@@ -146,15 +197,37 @@ export default function ResultView({ r }: { r: ScanResult }) {
 
       <div className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
         <Section title="What the page looks like">
-          {shot ? (
+          {shot && !shotFailed ? (
             <figure>
-              <img src={shot} alt={`Screenshot of ${r.final_url}`} loading="lazy" className="w-full rounded-2xl border border-reef/70" />
+              {shotLoading && (
+                <div className="mb-3 rounded-2xl border border-reef/70 bg-abyss/50 p-6 text-center text-sm text-mist">
+                  Loading captured screenshot...
+                </div>
+              )}
+              <img
+                key={shot}
+                ref={imgRef}
+                src={shot}
+                alt="Captured website preview"
+                onLoad={() => {
+                  setShotLoading(false);
+                  setShotFailed(false);
+                }}
+                onError={() => {
+                  setShotLoading(false);
+                  setShotFailed(true);
+                }}
+                className={`w-full rounded-2xl border border-reef/70 ${shotLoading ? "h-px opacity-0" : "block"}`}
+              />
               <figcaption className="mt-2 text-xs text-mist">
                 Captured in a sandboxed browser. {r.blocked_subrequests > 0 && `${r.blocked_subrequests} sub-requests were blocked by the network guard.`}
               </figcaption>
             </figure>
           ) : (
-            <p className="rounded-2xl border border-dashed border-reef p-8 text-center text-sm text-mist">{r.screenshot_error ?? "No screenshot was captured."}</p>
+            <div className="rounded-2xl border border-dashed border-reef p-8 text-center text-sm text-mist">
+              <p className="font-semibold text-foam">Screenshot unavailable</p>
+              <p className="mt-1">{r.screenshot_error ?? "The page preview could not be captured or is no longer stored."}</p>
+            </div>
           )}
         </Section>
 
@@ -245,11 +318,36 @@ export default function ResultView({ r }: { r: ScanResult }) {
 
       <Section title="Threat intelligence">
         <div className="grid gap-4 md:grid-cols-3">
-          <IntelCard name="Google Safe Browsing" r={r.intel.google_safe_browsing}>
-            {gsb.flagged ? <span className="text-lure">Listed as {gsb.threats?.join(", ")}.</span> : "Not on Google's blocklists."}
+          <IntelCard
+            name="Google Safe Browsing"
+            r={r.intel.google_safe_browsing}
+            outcome={gsb.status === "ok" ? (gsb.flagged ? "threat" : "clean") : undefined}
+          >
+            {gsb.status === "ok" && (
+              gsb.flagged
+                ? <span className="text-lure">Listed as {gsb.threats?.join(", ") || "unsafe"}.</span>
+                : "No threats found on Google Safe Browsing."
+            )}
           </IntelCard>
-          <IntelCard name="VirusTotal" r={r.intel.virustotal}>
-            {vt.status === "ok" && vt.known ? <span>{vt.malicious + vt.suspicious} of {vt.engines} engines flag this URL. </span> : <span>{vt.message ?? ""} </span>}
+          <IntelCard
+            name="VirusTotal"
+            r={r.intel.virustotal}
+            outcome={
+              vt.status === "ok"
+                ? ((vt.malicious ?? 0) + (vt.suspicious ?? 0) > 0 ? "threat" : "clean")
+                : undefined
+            }
+          >
+            {vt.status === "ok" && vt.known ? (
+              <span>
+                {(vt.malicious ?? 0) + (vt.suspicious ?? 0)} of {vt.engines} security engines flagged this URL
+                {vt.categories?.length ? ` (${vt.categories.slice(0, 3).join(", ")})` : ""}.{" "}
+              </span>
+            ) : vt.status === "ok" ? (
+              <span>No existing VirusTotal detections found. </span>
+            ) : vt.status === "pending" ? (
+              <span>{vt.message ?? "Submitted to VirusTotal; results pending."} </span>
+            ) : null}
             {vt.permalink && <a className="text-biolume underline-offset-4 hover:underline" href={vt.permalink} target="_blank" rel="noreferrer noopener">Open report</a>}
           </IntelCard>
           <UrlscanPanel r={r.intel.urlscan} />

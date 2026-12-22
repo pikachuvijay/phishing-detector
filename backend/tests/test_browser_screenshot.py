@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from app.config import Settings
+from app.db import History
+from app.services.browser import Browser
+from app.services.fetcher import SafeFetcher
+from app.services.intel import Intel
+from app.services.model import ModelRegistry
+from app.services.scanner import Scanner
+
+
+class _FakeResponse:
+    def __init__(self, status: int = 200):
+        self.status = status
+
+
+class _FakePage:
+    def __init__(self, scenario: str):
+        self.scenario = scenario
+        self.url = "about:blank"
+        self.closed = False
+
+    def on(self, event, cb):
+        pass
+
+    async def goto(self, url, wait_until="domcontentloaded", timeout=15000):
+        if self.scenario == "chrome_error":
+            self.url = "chrome-error://chromewebdata/"
+            raise RuntimeError("ERR_BLOCKED")
+        if self.scenario == "blank_fail":
+            self.url = "about:blank"
+            raise TimeoutError("Timed out")
+        self.url = url
+        return _FakeResponse(200)
+
+    async def wait_for_load_state(self, state, timeout=2000):
+        if self.scenario == "no_networkidle" and state == "networkidle":
+            raise TimeoutError("networkidle never reached")
+
+    async def screenshot(self, path, **kwargs):
+        if self.scenario == "empty_file":
+            Path(path).write_bytes(b"")
+            return
+        if self.scenario == "transient_shot_fail":
+            raise RuntimeError("TargetClosedError")
+        Path(path).write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9")
+
+    async def content(self):
+        return "<html><head><title>Rendered</title></head><body><h1>Hello</h1></body></html>"
+
+    async def title(self):
+        return "Rendered"
+
+    async def close(self):
+        self.closed = True
+
+
+class _FakeContext:
+    def __init__(self, scenario: str):
+        self.scenario = scenario
+        self.page = _FakePage(scenario)
+        self.closed = False
+
+    async def route(self, pattern, handler):
+        pass
+
+    async def new_page(self):
+        return self.page
+
+    async def close(self):
+        self.closed = True
+
+
+class _FakeBrowserHandle:
+    def __init__(self, scenarios: list[str]):
+        self.scenarios = scenarios
+        self.calls = 0
+        self.contexts: list[_FakeContext] = []
+
+    def is_connected(self):
+        return True
+
+    async def new_context(self, **kwargs):
+        sc = self.scenarios[min(self.calls, len(self.scenarios) - 1)]
+        self.calls += 1
+        ctx = _FakeContext(sc)
+        self.contexts.append(ctx)
+        return ctx
+
+    async def close(self):
+        pass
+
+
+async def test_browser_captures_even_when_networkidle_times_out(tmp_path):
+    b = Browser(Settings(_env_file=None, data_dir=tmp_path))
+    fake = _FakeBrowserHandle(["no_networkidle"])
+    b._ensure = lambda: _async_val(fake)  # type: ignore[method-assign]
+    out = tmp_path / "shot.jpg"
+    res = await b.capture("https://example.com/", out)
+    assert res["ok"] is True
+    assert out.exists() and out.stat().st_size > 0
+    assert fake.contexts[0].page.closed and fake.contexts[0].closed
+
+
+async def test_browser_retries_once_on_transient_failure(tmp_path):
+    b = Browser(Settings(_env_file=None, data_dir=tmp_path))
+    fake = _FakeBrowserHandle(["transient_shot_fail", "ok"])
+    b._ensure = lambda: _async_val(fake)  # type: ignore[method-assign]
+    out = tmp_path / "retry.jpg"
+    res = await b.capture("https://example.com/", out)
+    assert res["ok"] is True
+    assert fake.calls == 2
+    assert out.exists() and out.stat().st_size > 0
+
+
+async def test_browser_rejects_chrome_error_and_empty_file(tmp_path):
+    b = Browser(Settings(_env_file=None, data_dir=tmp_path))
+    fake_err = _FakeBrowserHandle(["chrome_error"])
+    b._ensure = lambda: _async_val(fake_err)  # type: ignore[method-assign]
+    res1 = await b.capture("https://blocked.example/", tmp_path / "err.jpg")
+    assert res1["ok"] is False and "Navigation failed" in res1["error"]
+
+    fake_empty = _FakeBrowserHandle(["empty_file"])
+    b._ensure = lambda: _async_val(fake_empty)  # type: ignore[method-assign]
+    res2 = await b.capture("https://empty.example/", tmp_path / "empty.jpg")
+    assert res2["ok"] is False
+    assert not (tmp_path / "empty.jpg").exists()
+
+
+async def test_scanner_verdict_independent_of_screenshot_failure(tmp_path, model_dir, site_transport, resolver):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "results.json").write_text(json.dumps({"model_version": "vtest", "feature_sets": {}}))
+    s = Settings(_env_file=None, models_dir=model_dir, reports_dir=reports, data_dir=tmp_path / "data")
+    (s.data_dir / "screenshots").mkdir(parents=True)
+    reg = ModelRegistry(model_dir)
+    reg.load()
+    reg.reputable = frozenset({"example.com"})
+
+    class _FailBrowser:
+        available = True
+        error = None
+
+        async def capture(self, url, out_path):
+            # Claim ok=True without creating file to also test Scanner's file-existence guard
+            return {"ok": True, "final_url": url, "title": "x", "html": "", "blocked_requests": 0}
+
+        async def close(self):
+            pass
+
+    sc = Scanner(
+        s,
+        reg,
+        History(s.data_dir / "h.sqlite3"),
+        _FailBrowser(),
+        fetcher=SafeFetcher(s, transport=site_transport, resolver=resolver),
+        intel=Intel(s, transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))),
+        whois_fn=lambda d: _async_val({"available": True, "domain": d, "age_days": 5000}),
+        tls_fn=lambda t: _async_val({"available": True, "verified": True, "issuer": "CA", "expired": False, "self_signed": False}),
+        resolver=resolver,
+    )
+    res = await sc.scan("https://example.com/")
+    assert res["verdict"] == "legitimate"
+    assert res["screenshot_url"] is None
+    assert res["screenshot_error"] is not None
+
+
+async def _async_val(v):
+    return v

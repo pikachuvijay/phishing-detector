@@ -15,6 +15,9 @@ const History = lazy(() => import("./pages/History"));
 const ScanDetail = lazy(() => import("./pages/ScanDetail"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 const Research = lazy(() => import("./pages/Research"));
+const Modules = lazy(() => import("./pages/Modules"));
+const QrScannerPage = lazy(() => import("./pages/modules/QrScannerPage"));
+const EmailScannerPage = lazy(() => import("./pages/modules/EmailScannerPage"));
 
 /**
  * Page wrapper. On exit, the old page is frozen in place (clipped to what was on screen) and reeled up
@@ -90,6 +93,9 @@ export default function App() {
                 <Route path="/history" element={<Page><History /></Page>} />
                 <Route path="/scan/:id" element={<Page><ScanDetail /></Page>} />
                 <Route path="/research" element={<Page><Research /></Page>} />
+                <Route path="/modules" element={<Page><Modules /></Page>} />
+                <Route path="/modules/qr" element={<Page><QrScannerPage /></Page>} />
+                <Route path="/modules/email" element={<Page><EmailScannerPage /></Page>} />
                 <Route path="*" element={<Page><NotFound /></Page>} />
               </Routes>
             </Suspense>

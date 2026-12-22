@@ -11,6 +11,11 @@ tldextract==5.1.3
 cryptography==44.0.0
 python-whois==0.9.5
 playwright==1.49.1
+python-multipart==0.0.20
+pillow==11.0.0
+opencv-python-headless==4.10.0.84
+pypdf==5.1.0
+oletools==0.60.2
 # models (versions must match ml/requirements.txt so pickles load)
 numpy==2.1.3
 pandas==2.2.3

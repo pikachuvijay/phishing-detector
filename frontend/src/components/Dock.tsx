@@ -74,6 +74,11 @@ export default function Dock() {
           <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="currentColor" aria-hidden="true"><path d="M4 20V10h3v10zm6.5 0V4h3v16zM17 20v-7h3v7z" /></svg>
           <span className="hidden text-sm font-medium lg:inline">Inside the models</span>
         </button>
+        <Link to="/modules" aria-label="Security modules" aria-current={pathname === "/modules" ? "page" : undefined}
+          className={`relative flex h-11 items-center gap-2 rounded-full px-3.5 transition-colors ${pathname === "/modules" ? "bg-biolume text-abyss" : "text-mist hover:text-foam"}`}>
+          <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="currentColor" aria-hidden="true"><path d="M3 3h8v8H3zm10 0h8v8h-8zM3 13h8v8H3zm10 0h8v8h-8z" /></svg>
+          <span className="hidden text-sm font-medium lg:inline">Modules</span>
+        </Link>
         <span className="mx-1 h-6 w-px bg-reef" aria-hidden="true" />
         <Link to="/history" aria-label="Scan history" className={`flex h-11 items-center rounded-full px-3.5 transition-colors ${pathname === "/history" ? "bg-biolume text-abyss" : "text-mist hover:text-foam"}`}>
           <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="currentColor" aria-hidden="true"><path d="M13 3a9 9 0 0 0-9 9H1l4 4 4-4H6a7 7 0 1 1 2.1 5l-1.4 1.4A9 9 0 1 0 13 3zm-1 5v5l4.3 2.5.7-1.2-3.5-2.1V8z" /></svg>

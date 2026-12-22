@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 
 from ..config import Settings
@@ -40,7 +41,8 @@ class Browser:
             try:
                 from playwright.async_api import async_playwright
 
-                self._pw = await async_playwright().start()
+                if self._pw is None:
+                    self._pw = await async_playwright().start()
                 self._browser = await self._pw.chromium.launch(
                     headless=True,
                     chromium_sandbox=self.s.browser_sandbox,
@@ -59,6 +61,15 @@ class Browser:
                 return None
             return self._browser
 
+    async def _reset_browser(self):
+        async with self._lock:
+            try:
+                if self._browser:
+                    await self._browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._browser = None
+
     async def close(self):
         try:
             if self._browser:
@@ -68,55 +79,134 @@ class Browser:
         except Exception:  # noqa: BLE001
             pass
 
-    async def _guard(self, route):
-        url = route.request.url
-        if url.startswith(("data:", "blob:", "about:")):
+    async def _capture_once(self, browser, url: str, out_path: Path) -> dict:
+        blocked = 0
+
+        async def guard(route):
+            nonlocal blocked
+            req_url = route.request.url
+            if req_url.startswith(("data:", "blob:", "about:")):
+                return await route.continue_()
+            try:
+                await asyncio.to_thread(check_url, req_url, allow_private=self.s.allow_private_targets)
+            except UnsafeURLError:
+                blocked += 1
+                return await route.abort("blockedbyclient")
+            except Exception:  # noqa: BLE001
+                return await route.abort("failed")
             return await route.continue_()
+
+        ctx = await browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            user_agent=self.s.user_agent,
+            accept_downloads=False,
+            service_workers="block",
+            java_script_enabled=True,
+            ignore_https_errors=True,
+            bypass_csp=False,
+            permissions=[],
+        )
+        page = None
         try:
-            await asyncio.to_thread(check_url, url, allow_private=self.s.allow_private_targets)
-        except UnsafeURLError:
-            self._blocked += 1
-            return await route.abort("blockedbyclient")
-        except Exception:  # noqa: BLE001
-            return await route.abort("failed")
-        return await route.continue_()
+            await ctx.route("**/*", guard)
+            page = await ctx.new_page()
+            page.on("download", lambda d: asyncio.ensure_future(d.cancel()))
+            page.on("dialog", lambda d: asyncio.ensure_future(d.dismiss()))
+
+            nav_timeout_ms = int(self.s.screenshot_timeout_s * 1000)
+            shot_timeout_ms = max(5000, min(nav_timeout_ms, 10000))
+            resp = None
+            nav_err = None
+            try:
+                resp = await page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+            except Exception as exc:  # noqa: BLE001
+                nav_err = type(exc).__name__
+
+            current_url = page.url or ""
+            if current_url in ("about:blank", "") or current_url.startswith("chrome-error://"):
+                reason = nav_err or "Empty or browser error page"
+                return {"ok": False, "error": f"Navigation failed: {reason}", "blocked_requests": blocked, "retryable": True}
+
+            for state, ms in (("load", 2500), ("networkidle", 2000)):
+                try:
+                    await page.wait_for_load_state(state, timeout=ms)
+                except Exception:  # noqa: BLE001
+                    pass
+            await asyncio.sleep(0.25)
+
+            log.info("Screenshot navigation completed url=%s status=%s", current_url, resp.status if resp else None)
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(
+                path=str(out_path),
+                type="jpeg",
+                quality=70,
+                full_page=False,
+                animations="disabled",
+                timeout=shot_timeout_ms,
+            )
+            if not out_path.exists() or out_path.stat().st_size == 0:
+                out_path.unlink(missing_ok=True)
+                return {"ok": False, "error": "Screenshot file was empty.", "blocked_requests": blocked, "retryable": True}
+
+            html = await page.content()
+            return {
+                "ok": True,
+                "final_url": current_url,
+                "title": (await page.title())[:200],
+                "status": resp.status if resp else None,
+                "html": html,
+                "blocked_requests": blocked,
+            }
+        except Exception as exc:  # noqa: BLE001
+            out_path.unlink(missing_ok=True)
+            return {
+                "ok": False,
+                "error": f"Screenshot failed: {type(exc).__name__}",
+                "blocked_requests": blocked,
+                "retryable": True,
+            }
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                await ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     async def capture(self, url: str, out_path: Path) -> dict:
         if not self.s.screenshot_enabled:
             return {"ok": False, "error": "Screenshots disabled."}
-        browser = await self._ensure()
-        if browser is None:
-            return {"ok": False, "error": "Headless browser not available on this machine (it is included in the Docker image)."}
+
+        t0 = time.perf_counter()
+        log.info("Screenshot capture started url=%s path=%s", url, out_path)
+
         async with self._sem:
-            self._blocked = 0
-            ctx = await browser.new_context(
-                viewport={"width": 1280, "height": 800}, user_agent=self.s.user_agent, accept_downloads=False,
-                service_workers="block", java_script_enabled=True, ignore_https_errors=True, bypass_csp=False,
-                permissions=[],
-            )
-            try:
-                await ctx.route("**/*", self._guard)
-                page = await ctx.new_page()
-                page.on("download", lambda d: asyncio.ensure_future(d.cancel()))
-                page.on("dialog", lambda d: asyncio.ensure_future(d.dismiss()))
-                timeout = int(self.s.screenshot_timeout_s * 1000)
-                resp = None
-                try:
-                    resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-                    try:
-                        await page.wait_for_load_state("networkidle", timeout=3500)
-                    except Exception:  # noqa: BLE001
-                        pass
-                except Exception as exc:  # noqa: BLE001
-                    if page.url in ("about:blank", ""):
-                        return {"ok": False, "error": f"Navigation failed: {type(exc).__name__}", "blocked_requests": self._blocked}
-                await page.screenshot(path=str(out_path), type="jpeg", quality=70, full_page=False, timeout=timeout)
-                html = await page.content()
-                return {
-                    "ok": True, "final_url": page.url, "title": (await page.title())[:200],
-                    "status": resp.status if resp else None, "html": html, "blocked_requests": self._blocked,
-                }
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "error": f"Screenshot failed: {type(exc).__name__}", "blocked_requests": self._blocked}
-            finally:
-                await ctx.close()
+            last_res: dict = {"ok": False, "error": "Screenshot unavailable."}
+            for attempt in range(2):
+                browser = await self._ensure()
+                if browser is None:
+                    last_res = {
+                        "ok": False,
+                        "error": "Headless browser not available on this machine (it is included in the Docker image).",
+                    }
+                    break
+                res = await self._capture_once(browser, url, out_path)
+                last_res = res
+                if res.get("ok") or not res.get("retryable") or attempt == 1:
+                    break
+                log.warning("Retrying screenshot capture url=%s reason=%s", url, res.get("error"))
+                if not browser.is_connected():
+                    await self._reset_browser()
+
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+            last_res.pop("retryable", None)
+            if last_res.get("ok"):
+                size = out_path.stat().st_size if out_path.exists() else 0
+                log.info("Screenshot capture succeeded path=%s bytes=%d duration_ms=%d", out_path, size, duration_ms)
+            else:
+                log.warning("Screenshot capture failed path=%s reason=%s duration_ms=%d", out_path, last_res.get("error"), duration_ms)
+            return last_res

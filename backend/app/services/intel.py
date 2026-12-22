@@ -16,16 +16,19 @@ import hashlib
 import httpx
 
 from ..config import Settings
+from .limits import TTLCache
 
 GSB_URL = "https://safebrowsing.googleapis.com/v4/threatMatches:find"
 VT_BASE = "https://www.virustotal.com/api/v3"
 URLSCAN_BASE = "https://urlscan.io/api/v1"
+_VALID_VISIBILITY = {"public", "unlisted", "private"}
 
 
 class Intel:
     def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
         self.s = settings
         self.transport = transport
+        self._urlscan_cache = TTLCache(ttl_s=max(settings.cache_ttl_s, 300), max_items=250)
 
     def _client(self, **kw) -> httpx.AsyncClient:
         if self.transport is not None:
@@ -34,39 +37,46 @@ class Intel:
 
     def configured(self) -> dict[str, bool]:
         return {
-            "google_safe_browsing": bool(self.s.google_safe_browsing_api_key),
-            "virustotal": bool(self.s.virustotal_api_key),
-            "urlscan": bool(self.s.urlscan_api_key),
+            "google_safe_browsing": bool(self.s.google_safe_browsing_api_key.strip()),
+            "virustotal": bool(self.s.virustotal_api_key.strip()),
+            "urlscan": bool(self.s.urlscan_api_key.strip()),
         }
 
     # ------------------------------------------------------------------ Google Safe Browsing
     async def safe_browsing(self, urls: list[str]) -> dict:
-        if not self.s.google_safe_browsing_api_key:
-            return {"status": "not_configured"}
+        key = self.s.google_safe_browsing_api_key.strip()
+        if not key:
+            return {"status": "not_configured", "configured": False}
         body = {
             "client": {"clientId": "phishguard-detector", "clientVersion": "1.0"},
             "threatInfo": {
                 "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
                 "platformTypes": ["ANY_PLATFORM"],
                 "threatEntryTypes": ["URL"],
-                "threatEntries": [{"url": u} for u in dict.fromkeys(urls)],
+                "threatEntries": [{"url": u} for u in dict.fromkeys(urls) if u],
             },
         }
         try:
             async with self._client() as c:
-                r = await c.post(GSB_URL, params={"key": self.s.google_safe_browsing_api_key}, json=body)
+                r = await c.post(GSB_URL, params={"key": key}, json=body)
             if r.status_code == 429:
-                return {"status": "rate_limited"}
+                return {"status": "rate_limited", "configured": True}
+            if r.status_code in (401, 403):
+                return {"status": "error", "configured": True, "error": f"Authentication failed (HTTP {r.status_code})."}
             if r.status_code != 200:
-                return {"status": "error", "error": f"HTTP {r.status_code}: {r.text[:160]}"}
-            matches = r.json().get("matches", [])
+                return {"status": "error", "configured": True, "error": f"HTTP {r.status_code}"}
+            try:
+                data = r.json()
+            except ValueError:
+                return {"status": "error", "configured": True, "error": "Invalid JSON response"}
+            matches = data.get("matches", [])
             return {
                 "status": "ok",
                 "flagged": bool(matches),
-                "threats": sorted({m.get("threatType", "UNKNOWN") for m in matches}),
+                "threats": sorted({m.get("threatType", "UNKNOWN") for m in matches if isinstance(m, dict)}),
             }
         except httpx.HTTPError as exc:
-            return {"status": "error", "error": type(exc).__name__}
+            return {"status": "error", "configured": True, "error": type(exc).__name__}
 
     # ------------------------------------------------------------------ VirusTotal
     @staticmethod
@@ -74,26 +84,42 @@ class Intel:
         return base64.urlsafe_b64encode(url.encode()).decode().strip("=")
 
     async def virustotal(self, url: str, submit_if_unknown: bool = True) -> dict:
-        if not self.s.virustotal_api_key:
-            return {"status": "not_configured"}
-        headers = {"x-apikey": self.s.virustotal_api_key, "accept": "application/json"}
+        key = self.s.virustotal_api_key.strip()
+        if not key:
+            return {"status": "not_configured", "configured": False}
+        headers = {"x-apikey": key, "accept": "application/json"}
         permalink = f"https://www.virustotal.com/gui/url/{hashlib.sha256(url.encode()).hexdigest()}"
         try:
             async with self._client(headers=headers) as c:
                 r = await c.get(f"{VT_BASE}/urls/{self.vt_id(url)}")
                 if r.status_code == 429:
-                    return {"status": "rate_limited", "permalink": permalink}
+                    return {"status": "rate_limited", "configured": True, "permalink": permalink}
+                if r.status_code in (401, 403):
+                    return {"status": "error", "configured": True, "error": f"Authentication failed (HTTP {r.status_code})."}
                 if r.status_code == 404:
                     if not submit_if_unknown:
                         return {"status": "ok", "known": False, "permalink": permalink}
                     s = await c.post(f"{VT_BASE}/urls", data={"url": url})
                     if s.status_code == 429:
-                        return {"status": "rate_limited", "permalink": permalink}
-                    return {"status": "pending", "known": False, "permalink": permalink,
-                            "message": "URL was new to VirusTotal and has been submitted; results appear in ~1 minute."}
+                        return {"status": "rate_limited", "configured": True, "permalink": permalink}
+                    if s.status_code in (401, 403):
+                        return {"status": "error", "configured": True, "error": f"Authentication failed (HTTP {s.status_code})."}
+                    if s.status_code not in (200, 201):
+                        return {"status": "error", "configured": True, "error": f"Submission failed (HTTP {s.status_code})"}
+                    return {
+                        "status": "pending",
+                        "known": False,
+                        "permalink": permalink,
+                        "message": "URL was new to VirusTotal and has been submitted; results appear in ~1 minute.",
+                    }
                 if r.status_code != 200:
-                    return {"status": "error", "error": f"HTTP {r.status_code}"}
-            attrs = r.json().get("data", {}).get("attributes", {})
+                    return {"status": "error", "configured": True, "error": f"HTTP {r.status_code}"}
+                try:
+                    payload = r.json()
+                except ValueError:
+                    return {"status": "error", "configured": True, "error": "Invalid JSON response"}
+
+            attrs = payload.get("data", {}).get("attributes", {})
             stats = attrs.get("last_analysis_stats", {})
             total = sum(int(v) for v in stats.values()) if stats else 0
             return {
@@ -110,44 +136,109 @@ class Intel:
                 "permalink": permalink,
             }
         except httpx.HTTPError as exc:
-            return {"status": "error", "error": type(exc).__name__}
+            return {"status": "error", "configured": True, "error": type(exc).__name__}
+
+    async def virustotal_file_hash(self, sha256: str) -> dict:
+        """Read-only SHA-256 reputation lookup on VirusTotal (never uploads file bytes)."""
+        key = self.s.virustotal_api_key.strip()
+        if not key:
+            return {"status": "not_configured", "configured": False}
+        digest = sha256.strip().lower()
+        permalink = f"https://www.virustotal.com/gui/file/{digest}"
+        headers = {"x-apikey": key, "accept": "application/json"}
+        try:
+            async with self._client(headers=headers) as c:
+                r = await c.get(f"{VT_BASE}/files/{digest}")
+            if r.status_code == 429:
+                return {"status": "rate_limited", "configured": True, "permalink": permalink}
+            if r.status_code in (401, 403):
+                return {"status": "error", "configured": True, "error": f"Authentication failed (HTTP {r.status_code})."}
+            if r.status_code == 404:
+                return {"status": "ok", "known": False, "permalink": permalink}
+            if r.status_code != 200:
+                return {"status": "error", "configured": True, "error": f"HTTP {r.status_code}"}
+            try:
+                payload = r.json()
+            except ValueError:
+                return {"status": "error", "configured": True, "error": "Invalid JSON response"}
+            attrs = payload.get("data", {}).get("attributes", {})
+            stats = attrs.get("last_analysis_stats", {})
+            total = sum(int(v) for v in stats.values()) if stats else 0
+            return {
+                "status": "ok",
+                "known": True,
+                "malicious": int(stats.get("malicious", 0)),
+                "suspicious": int(stats.get("suspicious", 0)),
+                "harmless": int(stats.get("harmless", 0)),
+                "undetected": int(stats.get("undetected", 0)),
+                "engines": total,
+                "permalink": permalink,
+            }
+        except httpx.HTTPError as exc:
+            return {"status": "error", "configured": True, "error": type(exc).__name__}
 
     # ------------------------------------------------------------------ URLScan.io
     async def urlscan_submit(self, url: str) -> dict:
-        if not self.s.urlscan_api_key:
-            return {"status": "not_configured"}
-        headers = {"API-Key": self.s.urlscan_api_key, "Content-Type": "application/json"}
+        key = self.s.urlscan_api_key.strip()
+        if not key:
+            return {"status": "not_configured", "configured": False}
+
+        if cached := self._urlscan_cache.get(url):
+            return {**cached, "deduplicated": True}
+
+        visibility = self.s.urlscan_visibility if self.s.urlscan_visibility in _VALID_VISIBILITY else "unlisted"
+        headers = {"API-Key": key, "Content-Type": "application/json"}
         try:
             async with self._client(headers=headers) as c:
-                r = await c.post(f"{URLSCAN_BASE}/scan/", json={"url": url, "visibility": self.s.urlscan_visibility})
+                r = await c.post(f"{URLSCAN_BASE}/scan/", json={"url": url, "visibility": visibility})
             if r.status_code == 429:
-                return {"status": "rate_limited"}
+                return {"status": "rate_limited", "configured": True}
+            if r.status_code in (401, 403):
+                return {"status": "error", "configured": True, "error": f"Authentication failed (HTTP {r.status_code})."}
             if r.status_code not in (200, 201):
-                msg = r.json().get("message") if r.headers.get("content-type", "").startswith("application/json") else r.text[:160]
-                return {"status": "error", "error": f"HTTP {r.status_code}: {msg}"}
-            data = r.json()
+                try:
+                    msg = r.json().get("message") if r.headers.get("content-type", "").startswith("application/json") else r.text[:120]
+                except ValueError:
+                    msg = r.text[:120]
+                return {"status": "error", "configured": True, "error": f"HTTP {r.status_code}: {msg}"}
+            try:
+                data = r.json()
+            except ValueError:
+                return {"status": "error", "configured": True, "error": "Invalid JSON response"}
             uuid = data.get("uuid")
-            return {
+            if not uuid:
+                return {"status": "error", "configured": True, "error": "Missing scan UUID in response"}
+            res = {
                 "status": "pending",
                 "uuid": uuid,
                 "report_url": data.get("result") or f"https://urlscan.io/result/{uuid}/",
                 "screenshot_url": f"https://urlscan.io/screenshots/{uuid}.png",
                 "message": "Scan queued at urlscan.io; the verdict is usually ready in 10-30 seconds.",
             }
+            self._urlscan_cache.set(url, res)
+            return res
         except httpx.HTTPError as exc:
-            return {"status": "error", "error": type(exc).__name__}
+            return {"status": "error", "configured": True, "error": type(exc).__name__}
 
     async def urlscan_result(self, uuid: str) -> dict:
-        if not self.s.urlscan_api_key:
-            return {"status": "not_configured"}
+        key = self.s.urlscan_api_key.strip()
+        if not key:
+            return {"status": "not_configured", "configured": False}
         try:
-            async with self._client(headers={"API-Key": self.s.urlscan_api_key}) as c:
+            async with self._client(headers={"API-Key": key}) as c:
                 r = await c.get(f"{URLSCAN_BASE}/result/{uuid}/")
             if r.status_code == 404:
                 return {"status": "pending", "uuid": uuid}
+            if r.status_code == 429:
+                return {"status": "rate_limited", "uuid": uuid}
+            if r.status_code in (401, 403):
+                return {"status": "error", "configured": True, "error": f"Authentication failed (HTTP {r.status_code})."}
             if r.status_code != 200:
-                return {"status": "error", "error": f"HTTP {r.status_code}"}
-            data = r.json()
+                return {"status": "error", "configured": True, "error": f"HTTP {r.status_code}"}
+            try:
+                data = r.json()
+            except ValueError:
+                return {"status": "error", "configured": True, "error": "Invalid JSON response"}
             overall = data.get("verdicts", {}).get("overall", {})
             page = data.get("page", {})
             return {
@@ -164,4 +255,4 @@ class Intel:
                 "screenshot_url": f"https://urlscan.io/screenshots/{uuid}.png",
             }
         except httpx.HTTPError as exc:
-            return {"status": "error", "error": type(exc).__name__}
+            return {"status": "error", "configured": True, "error": type(exc).__name__}

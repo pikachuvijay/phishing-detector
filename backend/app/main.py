@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from .config import Settings, get_settings
 from .db import History
+from .modules.router import register_modules
 from .security.ssrf import UnsafeURLError
 from .services.browser import Browser
 from .services.intel import Intel
@@ -62,6 +63,7 @@ def create_app(settings: Settings | None = None, scanner: Scanner | None = None)
             log.warning(w)
         yield
         await app.state.scanner.browser.close()
+        app.state.module_store.close()
 
     app = FastAPI(
         title="PhishGuard - Phishing Website Detection API",
@@ -174,6 +176,8 @@ def create_app(settings: Settings | None = None, scanner: Scanner | None = None)
         if not path.exists():
             raise HTTPException(404, "Figure not found.")
         return FileResponse(path, media_type="image/png")
+
+    register_modules(app, settings)
 
     return app
 

@@ -37,6 +37,10 @@ async def test_safe_browsing_clean_and_errors():
     assert r["status"] == "rate_limited"
     r = await _intel(lambda q: httpx.Response(400, text="API key not valid"), google_safe_browsing_api_key="k").safe_browsing(["http://a.com"])
     assert r["status"] == "error" and "400" in r["error"]
+    r_auth = await _intel(lambda q: httpx.Response(403), google_safe_browsing_api_key="k").safe_browsing(["http://a.com"])
+    assert r_auth["status"] == "error" and "Authentication failed" in r_auth["error"]
+    r_bad_json = await _intel(lambda q: httpx.Response(200, text="not-json"), google_safe_browsing_api_key="k").safe_browsing(["http://a.com"])
+    assert r_bad_json["status"] == "error" and "Invalid JSON" in r_bad_json["error"]
 
 
 async def test_virustotal_known():
@@ -76,8 +80,25 @@ async def test_urlscan_submit_and_result():
     i = _intel(h, urlscan_api_key="us")
     s = await i.urlscan_submit("http://x.com")
     assert s["status"] == "pending" and s["uuid"].startswith("0e5a")
+    # Second submit for the same URL reuses cached UUID without extra POST
+    s2 = await i.urlscan_submit("http://x.com")
+    assert s2["uuid"] == s["uuid"] and s2["deduplicated"] is True
     r = await i.urlscan_result(s["uuid"])
     assert r["status"] == "ok" and r["malicious"] and r["brands"] == ["PayPal"]
+
+
+async def test_virustotal_clean_and_errors():
+    def clean_h(req):
+        return httpx.Response(200, json={"data": {"attributes": {"last_analysis_stats": {"malicious": 0, "suspicious": 0, "harmless": 70, "undetected": 10}}}})
+
+    r = await _intel(clean_h, virustotal_api_key="vt").virustotal("http://clean.com/")
+    assert r["status"] == "ok" and r["known"] is True and r["malicious"] == 0 and r["engines"] == 80
+
+    r_rl = await _intel(lambda _: httpx.Response(429), virustotal_api_key="vt").virustotal("http://clean.com/")
+    assert r_rl["status"] == "rate_limited"
+
+    r_auth = await _intel(lambda _: httpx.Response(401), virustotal_api_key="vt").virustotal("http://clean.com/")
+    assert r_auth["status"] == "error" and "Authentication failed" in r_auth["error"]
 
 
 BASE = dict(reputable=False, free_hosting=False, whois={"available": False}, tls={"available": True, "verified": True, "issuer": "CA"},

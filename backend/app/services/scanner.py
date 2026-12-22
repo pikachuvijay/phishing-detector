@@ -131,6 +131,8 @@ class Scanner:
             fetch_error=fetch.error, gsb=gsb, vt=vt,
         )
 
+        shot_ready = bool(shot.get("ok")) and shot_path.exists() and shot_path.stat().st_size > 0
+        shot_error = None if shot_ready else (shot.get("error") or "Screenshot unavailable.")
         timings["total"] = int((time.perf_counter() - t0) * 1000)
         result = {
             "id": scan_id,
@@ -153,8 +155,8 @@ class Scanner:
             "whois": whois,
             "reputable_domain": reg in self.registry.reputable,
             "intel": {"google_safe_browsing": gsb, "virustotal": vt, "urlscan": us},
-            "screenshot_url": f"/api/screenshots/{scan_id}.jpg" if shot.get("ok") else None,
-            "screenshot_error": None if shot.get("ok") else shot.get("error"),
+            "screenshot_url": f"/api/screenshots/{scan_id}.jpg" if shot_ready else None,
+            "screenshot_error": shot_error,
             "page_title": shot.get("title"),
             "blocked_subrequests": shot.get("blocked_requests", 0),
             "model": {"version": self.registry.version, **{f"{k}_model": b["name"] for k, b in self.registry.bundles.items()}},

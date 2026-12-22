@@ -38,7 +38,9 @@ class Settings(BaseSettings):
 
     # --- service ---
     cors_origins: str = "http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173"
+    extension_origin: str = ""  # exact chrome-extension://<id> origin when set
     rate_limit_per_minute: int = 10
+    extension_rate_limit_per_minute: int = 60
     trust_proxy_headers: bool = False  # true behind the bundled nginx (docker-compose)
     cache_ttl_s: int = 900
     history_limit: int = 200
@@ -51,7 +53,11 @@ class Settings(BaseSettings):
 
     @property
     def cors_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip() and o.strip() != "*"]
+        ext = self.extension_origin.strip()
+        if ext and ext.startswith("chrome-extension://") and "*" not in ext and ext not in origins:
+            origins.append(ext)
+        return origins
 
 
 @lru_cache
