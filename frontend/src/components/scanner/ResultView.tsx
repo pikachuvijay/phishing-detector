@@ -217,7 +217,7 @@ export default function ResultView({ r }: { r: ScanResult }) {
                   setShotLoading(false);
                   setShotFailed(true);
                 }}
-                className={`w-full rounded-2xl border border-reef/70 ${shotLoading ? "h-px opacity-0" : "block"}`}
+                className={`h-auto w-full max-w-full rounded-2xl border border-reef/70 ${shotLoading ? "h-px opacity-0" : "block"}`}
               />
               <figcaption className="mt-2 text-xs text-mist">
                 Captured in a sandboxed browser. {r.blocked_subrequests > 0 && `${r.blocked_subrequests} sub-requests were blocked by the network guard.`}

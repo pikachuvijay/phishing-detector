@@ -19,10 +19,10 @@ services:
         value: /app/data
       - key: TRUST_PROXY_HEADERS
         value: "true"
-      # Render Free tier has 512 MB RAM; headless Chromium + ML models use ~718 MiB locally.
-      # Keep SCREENSHOT_ENABLED=false on Free tier (set "true" on >=2 GB plans like Standard).
+      # Headless Chromium + ML models can approach Render Free tier's 512 MB RAM limit on heavy pages;
+      # set "false" if OOM occurs on Free tier, or use a >=2 GB plan for guaranteed headroom.
       - key: SCREENSHOT_ENABLED
-        value: "false"
+        value: "true"
       # Update this if Render assigns a different subdomain to phishguard-web.
       - key: CORS_ORIGINS
         value: https://phishguard-web.onrender.com

@@ -47,7 +47,7 @@ class Browser:
                     headless=True,
                     chromium_sandbox=self.s.browser_sandbox,
                     args=[
-                        "--disable-dev-shm-usage", "--disable-extensions", "--disable-background-networking",
+                        "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--disable-background-networking",
                         "--disable-sync", "--disable-default-apps", "--no-first-run", "--mute-audio",
                         "--disable-features=DownloadBubble,DownloadBubbleV2",
                     ],

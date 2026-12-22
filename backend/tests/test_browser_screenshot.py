@@ -173,3 +173,68 @@ async def test_scanner_verdict_independent_of_screenshot_failure(tmp_path, model
 
 async def _async_val(v):
     return v
+
+
+def test_screenshot_endpoint_serves_jpeg_with_cors_for_url_and_qr(tmp_path, model_dir, site_transport, resolver):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "results.json").write_text(json.dumps({"model_version": "vtest", "feature_sets": {}}))
+    s = Settings(
+        _env_file=None,
+        models_dir=model_dir,
+        reports_dir=reports,
+        data_dir=tmp_path / "data",
+        screenshot_enabled=True,
+        cors_origin_regex=r"^https://phishguard-web(-[a-z0-9]+)?\.onrender\.com$",
+    )
+    (s.data_dir / "screenshots").mkdir(parents=True)
+    reg = ModelRegistry(model_dir)
+    reg.load()
+    reg.reputable = frozenset({"example.com"})
+
+    class _OkBrowser:
+        available = True
+        error = None
+
+        async def capture(self, url, out_path):
+            Path(out_path).write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9")
+            return {"ok": True, "final_url": url, "title": "Example", "html": "", "blocked_requests": 0}
+
+        async def close(self):
+            pass
+
+    sc = Scanner(
+        s,
+        reg,
+        History(s.data_dir / "h.sqlite3"),
+        _OkBrowser(),
+        fetcher=SafeFetcher(s, transport=site_transport, resolver=resolver),
+        intel=Intel(s, transport=httpx.MockTransport(lambda _: httpx.Response(200, json={}))),
+        whois_fn=lambda d: _async_val({"available": True, "domain": d, "age_days": 5000}),
+        tls_fn=lambda t: _async_val({"available": True, "verified": True, "issuer": "CA", "expired": False, "self_signed": False}),
+        resolver=resolver,
+    )
+    origin = "https://phishguard-web-oua2.onrender.com"
+    with TestClient(create_app(s, sc)) as client:
+        r_url = client.post("/api/scan", json={"url": "https://example.com/", "use_cache": False}, headers={"Origin": origin})
+        assert r_url.status_code == 200
+        shot_url = r_url.json()["screenshot_url"]
+        assert shot_url and shot_url.startswith("/api/screenshots/") and shot_url.endswith(".jpg")
+
+        r_img = client.get(shot_url, headers={"Origin": origin})
+        assert r_img.status_code == 200
+        assert r_img.headers["content-type"] == "image/jpeg"
+        assert r_img.headers.get("access-control-allow-origin") == origin
+
+        r_qr = client.post(
+            "/api/modules/qr/scan-payload",
+            json={"payload": "https://example.com/", "source": "live_camera", "use_cache": False},
+            headers={"Origin": origin},
+        )
+        assert r_qr.status_code == 200
+        qr_shot = r_qr.json()["items"][0]["url_scan"]["screenshot_url"]
+        assert qr_shot and qr_shot.startswith("/api/screenshots/") and qr_shot.endswith(".jpg")
