@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     max_response_bytes: int = 3_000_000
     screenshot_enabled: bool = True
     screenshot_timeout_s: float = 15.0
+    browser_launch_timeout_s: float = 22.0
+    browser_concurrency: int = 1
     browser_sandbox: bool = False  # set true if the host kernel allows Chromium's sandbox in the container
     whois_timeout_s: float = 6.0
     intel_timeout_s: float = 8.0

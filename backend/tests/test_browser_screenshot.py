@@ -287,3 +287,121 @@ async def test_browser_slow_unreachable_and_timeout_cleanup(tmp_path):
     assert res_to["ok"] is False
     assert "timed out" in res_to["error"].lower()
     assert not (tmp_path / "hang.jpg").exists()
+
+
+async def test_browser_launch_timeout_cleans_up_and_respects_concurrency(tmp_path):
+    import asyncio
+
+    s = Settings(_env_file=None, data_dir=tmp_path, browser_launch_timeout_s=0.05, browser_concurrency=1)
+    b = Browser(s)
+    assert b._sem._value == 1
+
+    reset_called = False
+
+    async def _slow_ensure():
+        await asyncio.sleep(1.0)
+        return _FakeBrowserHandle(["ok"])
+
+    async def _track_reset():
+        nonlocal reset_called
+        reset_called = True
+
+    b._ensure = _slow_ensure  # type: ignore[method-assign]
+    b._reset_browser = _track_reset  # type: ignore[method-assign]
+
+    orig_wait_for = asyncio.wait_for
+
+    async def _short_wait(coro, timeout=None):
+        return await orig_wait_for(coro, timeout=min(timeout or 0.05, 0.05))
+
+    asyncio.wait_for = _short_wait  # type: ignore[assignment]
+    try:
+        res = await b.capture("https://example.com/", tmp_path / "launch_to.jpg")
+    finally:
+        asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
+
+    assert res["ok"] is False
+    assert "launch timed out" in res["error"].lower()
+    assert reset_called is True
+    assert not (tmp_path / "launch_to.jpg").exists()
+
+
+async def test_cold_launch_uses_22s_budget_warm_uses_15s_and_retry_is_bounded(tmp_path):
+    import asyncio
+
+    s = Settings(_env_file=None, data_dir=tmp_path)  # defaults: launch=22.0, screenshot=15.0, total_scan=40.0
+    b = Browser(s)
+    recorded_ensure_timeouts: list[float] = []
+    recorded_capture_timeouts: list[float] = []
+
+    fake_ok = _FakeBrowserHandle(["ok"])
+
+    async def _fake_ensure_cold():
+        return fake_ok
+
+    b._ensure = _fake_ensure_cold  # type: ignore[method-assign]
+    orig_wait_for = asyncio.wait_for
+
+    async def _spy_wait_for(coro, timeout=None):
+        name = getattr(getattr(coro, "cr_code", None), "co_name", "")
+        if name == "_fake_ensure_cold":
+            recorded_ensure_timeouts.append(timeout)
+        elif name == "_capture_once":
+            recorded_capture_timeouts.append(timeout)
+        return await orig_wait_for(coro, timeout=timeout)
+
+    asyncio.wait_for = _spy_wait_for  # type: ignore[assignment]
+    try:
+        # Cold launch (self._browser is None)
+        res_cold = await b.capture("https://example.com/", tmp_path / "cold.jpg")
+        assert res_cold["ok"] is True
+        assert recorded_ensure_timeouts[-1] == pytest.approx(22.0, abs=0.2)
+        assert recorded_capture_timeouts[-1] > 15.0  # cold budget is 32s, not capped at 15s
+
+        # Warm capture (self._browser is connected)
+        b._browser = fake_ok
+        res_warm = await b.capture("https://example.com/", tmp_path / "warm.jpg")
+        assert res_warm["ok"] is True
+        assert recorded_capture_timeouts[-1] <= 15.0
+    finally:
+        asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
+
+
+async def test_cleanup_locked_does_not_deadlock_under_lock_or_cancellation(tmp_path):
+    import asyncio
+
+    s = Settings(_env_file=None, data_dir=tmp_path, browser_launch_timeout_s=5.0)
+    b = Browser(s)
+
+    class _Closable:
+        def __init__(self):
+            self.closed = False
+            self.stopped = False
+
+        async def close(self):
+            self.closed = True
+
+        async def stop(self):
+            self.stopped = True
+
+    c = _Closable()
+    b._browser = c
+    b._pw = c
+
+    # Calling _cleanup_locked while self._lock is already held must not deadlock
+    async with b._lock:
+        await asyncio.wait_for(b._cleanup_locked(), timeout=1.0)
+    assert c.closed is True
+    assert c.stopped is True
+    assert b._browser is None and b._pw is None
+
+    # Even if browser.close() hangs, _cleanup_locked bounds cleanup and clears handles
+    class _HangingBrowser:
+        async def close(self):
+            await asyncio.sleep(10.0)
+
+    b._browser = _HangingBrowser()
+    b._pw = _Closable()
+    async with b._lock:
+        await asyncio.wait_for(b._cleanup_locked(), timeout=3.0)
+    assert b._browser is None and b._pw is None

@@ -32,14 +32,29 @@ class Browser:
         self._pw = None
         self._browser = None
         self._lock = asyncio.Lock()
-        self._sem = asyncio.Semaphore(2)
+        self._sem = asyncio.Semaphore(max(1, settings.browser_concurrency))
         self.available: bool | None = None
         self.error: str | None = None
+
+    async def _cleanup_locked(self):
+        browser, self._browser = self._browser, None
+        pw, self._pw = self._pw, None
+        if browser is not None:
+            try:
+                await asyncio.wait_for(browser.close(), timeout=2.0)
+            except (Exception, asyncio.TimeoutError):  # noqa: BLE001
+                pass
+        if pw is not None:
+            try:
+                await asyncio.wait_for(pw.stop(), timeout=2.0)
+            except (Exception, asyncio.TimeoutError):  # noqa: BLE001
+                pass
 
     async def _ensure(self):
         async with self._lock:
             if self._browser is not None and self._browser.is_connected():
                 return self._browser
+            launch_ms = max(5000, int(self.s.browser_launch_timeout_s * 1000))
             try:
                 from playwright.async_api import async_playwright
 
@@ -48,7 +63,7 @@ class Browser:
                 self._browser = await self._pw.chromium.launch(
                     headless=True,
                     chromium_sandbox=self.s.browser_sandbox,
-                    timeout=12000,
+                    timeout=launch_ms,
                     args=[
                         "--disable-dev-shm-usage", "--disable-gpu", "--disable-software-rasterizer",
                         "--renderer-process-limit=1", "--no-zygote", "--disable-extensions",
@@ -58,7 +73,13 @@ class Browser:
                 )
                 self.available = True
                 self.error = None
+            except asyncio.CancelledError:
+                await self._cleanup_locked()
+                self.available = False
+                self.error = "Headless browser launch cancelled/timed out."
+                raise
             except Exception as exc:  # noqa: BLE001
+                await self._cleanup_locked()
                 self.available = False
                 self.error = f"{type(exc).__name__}: {exc}"[:300]
                 log.warning("Playwright unavailable: %s", self.error)
@@ -67,21 +88,11 @@ class Browser:
 
     async def _reset_browser(self):
         async with self._lock:
-            try:
-                if self._browser:
-                    await self._browser.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._browser = None
+            await self._cleanup_locked()
 
     async def close(self):
-        try:
-            if self._browser:
-                await self._browser.close()
-            if self._pw:
-                await self._pw.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        async with self._lock:
+            await self._cleanup_locked()
 
     async def _capture_once(self, browser, url: str, out_path: Path, budget_s: float) -> dict:
         blocked = 0
@@ -200,10 +211,14 @@ class Browser:
             return {"ok": False, "error": "Screenshots disabled."}
 
         t0 = time.perf_counter()
-        max_budget_s = min(max(self.s.screenshot_timeout_s, 6.0), 15.0)
+        launch_budget_s = max(5.0, self.s.browser_launch_timeout_s)
+        warm_budget_s = min(max(self.s.screenshot_timeout_s, 6.0), 15.0)
+        cold_budget_s = min(launch_budget_s + 10.0, max(15.0, self.s.total_scan_budget_s - 5.0))
         log.info("Screenshot capture started url=%s path=%s", url, out_path)
 
         async with self._sem:
+            needs_launch = self._browser is None or not self._browser.is_connected()
+            max_budget_s = cold_budget_s if needs_launch else warm_budget_s
             last_res: dict = {"ok": False, "error": "Screenshot unavailable."}
             for attempt in range(2):
                 remaining = max_budget_s - (time.perf_counter() - t0)
@@ -211,8 +226,9 @@ class Browser:
                     last_res = {"ok": False, "error": "Screenshot timed out."}
                     break
                 try:
-                    browser = await asyncio.wait_for(self._ensure(), timeout=min(remaining, 12.0))
+                    browser = await asyncio.wait_for(self._ensure(), timeout=min(remaining, launch_budget_s))
                 except asyncio.TimeoutError:
+                    await self._reset_browser()
                     last_res = {"ok": False, "error": "Headless browser launch timed out."}
                     break
                 if browser is None:
@@ -222,10 +238,13 @@ class Browser:
                     }
                     break
                 attempt_budget = max_budget_s - (time.perf_counter() - t0)
+                if attempt_budget <= 1.0:
+                    last_res = {"ok": False, "error": "Screenshot timed out."}
+                    break
                 try:
                     res = await asyncio.wait_for(
                         self._capture_once(browser, url, out_path, attempt_budget),
-                        timeout=max(2.0, attempt_budget),
+                        timeout=attempt_budget,
                     )
                 except asyncio.TimeoutError:
                     out_path.unlink(missing_ok=True)

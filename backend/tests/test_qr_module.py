@@ -170,6 +170,13 @@ async def _fake_tls(target):
     return {"available": True, "verified": True, "issuer": "Test CA", "expired": False, "self_signed": False}
 
 
+@pytest.fixture(autouse=True)
+def _reset_qr_rate_limiter():
+    from app.modules.qr import router as qr_router
+
+    qr_router._qr_limiter._hits.clear()
+
+
 @pytest.fixture
 def qr_client(tmp_path, model_dir, site_transport, resolver):
     reports = tmp_path / "reports"
@@ -355,3 +362,272 @@ def test_qr_cors_origin_regex(tmp_path, model_dir, site_transport, resolver):
             },
         )
         assert bad_pre.headers.get("access-control-allow-origin") is None
+
+
+def _make_browser_client(tmp_path, model_dir, site_transport, resolver, *, gsb_flag_paypal: bool = False, launch_timeout_s: float = 22.0):
+    from app.services.browser import Browser
+
+    reports = tmp_path / "reports"
+    reports.mkdir(exist_ok=True)
+    (reports / "results.json").write_text(json.dumps({"model_version": "vtest", "feature_sets": {}}))
+    s = Settings(
+        _env_file=None,
+        models_dir=model_dir,
+        reports_dir=reports,
+        data_dir=tmp_path / "data",
+        rate_limit_per_minute=50,
+        browser_launch_timeout_s=launch_timeout_s,
+        browser_concurrency=1,
+        google_safe_browsing_api_key="k" if gsb_flag_paypal else "",
+        virustotal_api_key="",
+        urlscan_api_key="",
+    )
+    (s.data_dir / "screenshots").mkdir(parents=True, exist_ok=True)
+    reg = ModelRegistry(model_dir)
+    reg.load()
+    reg.reputable = frozenset({"example.com"})
+
+    def _gsb(req):
+        if gsb_flag_paypal and "safebrowsing" in str(req.url):
+            body = json.loads(req.content)
+            flagged = any("paypal" in e["url"] for e in body["threatInfo"]["threatEntries"])
+            return httpx.Response(200, json={"matches": [{"threatType": "SOCIAL_ENGINEERING"}]} if flagged else {})
+        return httpx.Response(200, json={})
+
+    browser = Browser(s)
+    scanner = Scanner(
+        s,
+        reg,
+        History(s.data_dir / "history.sqlite3"),
+        browser,
+        fetcher=SafeFetcher(s, transport=site_transport, resolver=resolver),
+        intel=Intel(s, transport=httpx.MockTransport(_gsb)),
+        whois_fn=_fake_whois,
+        tls_fn=_fake_tls,
+        resolver=resolver,
+    )
+    return s, browser, scanner
+
+
+class _FakeQRPage:
+    def __init__(self):
+        self.url = "about:blank"
+
+    def on(self, event, cb):
+        pass
+
+    async def goto(self, url, wait_until="domcontentloaded", timeout=15000):
+        self.url = url
+        return type("Resp", (), {"status": 200})()
+
+    async def wait_for_load_state(self, state, timeout=2000):
+        pass
+
+    async def screenshot(self, path, **kwargs):
+        from pathlib import Path
+        Path(path).write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9")
+
+    async def content(self):
+        return "<html><head><title>QR Target</title></head><body>OK</body></html>"
+
+    async def title(self):
+        return "QR Target"
+
+    async def close(self):
+        pass
+
+
+class _FakeQRContext:
+    async def route(self, pattern, handler):
+        pass
+
+    async def new_page(self):
+        return _FakeQRPage()
+
+    async def close(self):
+        pass
+
+
+class _FakeQRBrowserHandle:
+    def __init__(self):
+        self.closed = False
+
+    def is_connected(self):
+        return not self.closed
+
+    async def new_context(self, **kwargs):
+        return _FakeQRContext()
+
+    async def close(self):
+        self.closed = True
+
+
+def test_qr_upload_phishing_verdict_and_screenshot_png_jpeg(tmp_path, model_dir, site_transport, resolver):
+    s, browser, scanner = _make_browser_client(tmp_path, model_dir, site_transport, resolver, gsb_flag_paypal=True)
+    handle = _FakeQRBrowserHandle()
+
+    async def _ok_ensure():
+        browser._browser = handle
+        return handle
+
+    browser._ensure = _ok_ensure  # type: ignore[method-assign]
+    img = make_qr_image("http://paypal.example.com/login")
+
+    with TestClient(create_app(s, scanner)) as client:
+        for fmt, mime in (("PNG", "image/png"), ("JPEG", "image/jpeg")):
+            r = client.post(
+                "/api/modules/qr/scan-image",
+                files={"file": (f"phish.{fmt.lower()}", _img_bytes(img, fmt=fmt), mime)},
+                data={"use_cache": "false"},
+            )
+            assert r.status_code == 200, r.text
+            d = r.json()
+            assert d["status"] == "ok"
+            assert d["source"] == "image_upload"
+            assert d["qr_count"] == 1
+            item = d["items"][0]
+            assert item["kind"] == "url"
+            assert item["url"] == "http://paypal.example.com/login"
+            assert d["verdict"] == "phishing"
+            assert item["url_scan"]["verdict"] == "phishing"
+            shot_url = item["url_scan"]["screenshot_url"]
+            assert shot_url and shot_url.startswith("/api/screenshots/") and shot_url.endswith(".jpg")
+            shot_resp = client.get(shot_url)
+            assert shot_resp.status_code == 200
+            assert shot_resp.headers["content-type"] == "image/jpeg"
+            assert shot_resp.content.startswith(b"\xff\xd8") and shot_resp.content.endswith(b"\xff\xd9")
+
+
+def test_qr_upload_invalid_formats_and_corrupted_images(qr_client):
+    # Unsupported image formats (GIF, WEBP, SVG)
+    gif_buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(gif_buf, format="GIF")
+    r_gif = qr_client.post("/api/modules/qr/scan-image", files={"file": ("a.gif", gif_buf.getvalue(), "image/gif")})
+    assert r_gif.status_code == 400 and r_gif.json()["code"] == "invalid_image"
+
+    webp_buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(webp_buf, format="WEBP")
+    r_webp = qr_client.post("/api/modules/qr/scan-image", files={"file": ("a.webp", webp_buf.getvalue(), "image/webp")})
+    assert r_webp.status_code == 400 and r_webp.json()["code"] == "invalid_image"
+
+    # GIF bytes masquerading as image/png
+    r_spoof = qr_client.post("/api/modules/qr/scan-image", files={"file": ("fake.png", gif_buf.getvalue(), "image/png")})
+    assert r_spoof.status_code == 400 and r_spoof.json()["code"] == "invalid_image"
+
+    r_svg = qr_client.post("/api/modules/qr/scan-image", files={"file": ("a.svg", b"<svg></svg>", "image/svg+xml")})
+    assert r_svg.status_code == 400 and r_svg.json()["code"] == "invalid_image"
+
+    # Corrupted truncated PNG and JPEG payloads
+    r_bad_png = qr_client.post(
+        "/api/modules/qr/scan-image",
+        files={"file": ("corrupt.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00", "image/png")},
+    )
+    assert r_bad_png.status_code == 400 and r_bad_png.json()["code"] == "invalid_image"
+
+    r_bad_jpg = qr_client.post(
+        "/api/modules/qr/scan-image",
+        files={"file": ("corrupt.jpg", b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01", "image/jpeg")},
+    )
+    assert r_bad_jpg.status_code == 400 and r_bad_jpg.json()["code"] == "invalid_image"
+
+
+def test_qr_live_camera_phishing_and_screenshot_preview(tmp_path, model_dir, site_transport, resolver):
+    s, browser, scanner = _make_browser_client(tmp_path, model_dir, site_transport, resolver, gsb_flag_paypal=True)
+    handle = _FakeQRBrowserHandle()
+
+    async def _ok_ensure():
+        browser._browser = handle
+        return handle
+
+    browser._ensure = _ok_ensure  # type: ignore[method-assign]
+
+    with TestClient(create_app(s, scanner)) as client:
+        r_phish = client.post(
+            "/api/modules/qr/scan-payload",
+            json={"payload": "http://paypal.example.com/login", "source": "live_camera", "use_cache": False},
+        )
+        assert r_phish.status_code == 200, r_phish.text
+        d = r_phish.json()
+        assert d["source"] == "live_camera"
+        assert d["verdict"] == "phishing"
+        shot_url = d["items"][0]["url_scan"]["screenshot_url"]
+        assert shot_url and shot_url.startswith("/api/screenshots/") and shot_url.endswith(".jpg")
+        shot_resp = client.get(shot_url)
+        assert shot_resp.status_code == 200 and shot_resp.headers["content-type"] == "image/jpeg"
+
+
+def test_qr_upload_and_camera_with_browser_timeout_cleanup_and_recovery(tmp_path, model_dir, site_transport, resolver):
+    import asyncio
+
+    s, browser, scanner = _make_browser_client(tmp_path, model_dir, site_transport, resolver, launch_timeout_s=0.05)
+    handle = _FakeQRBrowserHandle()
+    state = {"mode": "hang"}
+    orig_wait_for = asyncio.wait_for
+
+    async def _controlled_ensure():
+        async with browser._lock:
+            if state["mode"] == "hang":
+                browser._browser = handle
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await browser._cleanup_locked()
+                    raise
+            browser._browser = handle
+            return handle
+
+    browser._ensure = _controlled_ensure  # type: ignore[method-assign]
+
+    async def _short_wait(coro, timeout=None):
+        cap = 0.05 if state["mode"] == "hang" else timeout
+        return await orig_wait_for(coro, timeout=cap)
+
+    asyncio.wait_for = _short_wait  # type: ignore[assignment]
+    try:
+        img = make_qr_image("https://example.com/")
+        with TestClient(create_app(s, scanner)) as client:
+            # 1. Image upload during launch timeout -> _cleanup_locked() runs without deadlock, verdict still succeeds
+            r_to_img = client.post(
+                "/api/modules/qr/scan-image",
+                files={"file": ("qr.png", _img_bytes(img, fmt="PNG"), "image/png")},
+                data={"use_cache": "false"},
+            )
+            assert r_to_img.status_code == 200
+            d_to_img = r_to_img.json()
+            assert d_to_img["verdict"] == "legitimate"
+            assert d_to_img["items"][0]["url_scan"]["screenshot_url"] is None
+            assert "timed out" in (d_to_img["items"][0]["url_scan"]["screenshot_error"] or "").lower()
+            assert browser._browser is None and handle.closed is True
+
+            # 2. Live camera during launch timeout -> cleans up cleanly without deadlock
+            handle.closed = False
+            r_to_cam = client.post(
+                "/api/modules/qr/scan-payload",
+                json={"payload": "https://example.com/", "source": "live_camera", "use_cache": False},
+            )
+            assert r_to_cam.status_code == 200
+            d_to_cam = r_to_cam.json()
+            assert d_to_cam["items"][0]["url_scan"]["screenshot_url"] is None
+            assert browser._browser is None and handle.closed is True
+
+            # 3. Recovery: subsequent JPEG upload and live camera scan succeed with screenshot previews
+            state["mode"] = "ok"
+            handle.closed = False
+            r_ok_img = client.post(
+                "/api/modules/qr/scan-image",
+                files={"file": ("qr.jpg", _img_bytes(img, fmt="JPEG"), "image/jpeg")},
+                data={"use_cache": "false"},
+            )
+            assert r_ok_img.status_code == 200
+            shot1 = r_ok_img.json()["items"][0]["url_scan"]["screenshot_url"]
+            assert shot1 and client.get(shot1).status_code == 200
+
+            r_ok_cam = client.post(
+                "/api/modules/qr/scan-payload",
+                json={"payload": "https://example.com/", "source": "live_camera", "use_cache": False},
+            )
+            assert r_ok_cam.status_code == 200
+            shot2 = r_ok_cam.json()["items"][0]["url_scan"]["screenshot_url"]
+            assert shot2 and client.get(shot2).status_code == 200
+    finally:
+        asyncio.wait_for = orig_wait_for  # type: ignore[assignment]

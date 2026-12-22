@@ -23,6 +23,10 @@ services:
       # set "false" if OOM occurs on Free tier, or use a >=2 GB plan for guaranteed headroom.
       - key: SCREENSHOT_ENABLED
         value: "true"
+      - key: BROWSER_LAUNCH_TIMEOUT_S
+        value: "22.0"
+      - key: BROWSER_CONCURRENCY
+        value: "1"
       # Update this if Render assigns a different subdomain to phishguard-web.
       - key: CORS_ORIGINS
         value: https://phishguard-web.onrender.com
